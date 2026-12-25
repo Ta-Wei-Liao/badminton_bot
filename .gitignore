@@ -171,4 +171,5 @@ cython_debug/
 .pypirc
 
 # MacOS
-.DS_Storelogs/
+.DS_Store
+logs/
