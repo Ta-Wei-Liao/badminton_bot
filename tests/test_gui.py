@@ -16,6 +16,7 @@ from badminton_bot.gui import (
     in_quiet_window,
     is_dev_mode,
     results_grid,
+    results_reporter,
     run_grab,
     stage_reporter,
     status_text,
@@ -111,6 +112,15 @@ def test_stage_reporter_only_enqueues():
 
     assert drain(events) == [("stage", "等待登入")]
     assert [cell.cell_contents for cell in report.__closure__] == [events]
+
+
+def test_results_reporter_only_enqueues():
+    events: queue.Queue = queue.Queue()
+    attempts = [make_attempt("羽球7-1", 20, True)]
+
+    results_reporter(events)(attempts)
+
+    assert drain(events) == [("results", attempts)]
 
 
 def test_run_grab_delivers_stages_and_outcome_through_the_queue(offline_engine):

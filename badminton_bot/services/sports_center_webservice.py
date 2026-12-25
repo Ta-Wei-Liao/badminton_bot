@@ -313,6 +313,10 @@ class SportsCenterWebService(ABC):
     booking_window_days: int
     courts: tuple[Court, ...]
 
+    # 登入後要不要用列表頁的 Date 標頭量伺服器時鐘。回應時間超過 0.3 秒左右就不可能收斂，
+    # 這種網站要設成 False，省下注定失敗的請求，直接用 NTP
+    probes_server_clock: bool = True
+
     # 網站明確拒絕了這組帳密。和「網站沒回應」分開，才不會叫人去檢查沒有錯的密碼
     login_rejected: bool = False
 
