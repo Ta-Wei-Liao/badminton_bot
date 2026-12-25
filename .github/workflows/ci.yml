@@ -1,3 +1,4 @@
+# 每個 PR 都跑的快速檢查。三個平台的完整打包在 build-check.yml，只在改到打包相關檔案時才跑
 name: CI
 
 on:
@@ -24,5 +25,22 @@ jobs:
           python -m pip install pip-audit==2.10.1
           pip-audit --no-deps --disable-pip -r constraints.txt
 
-  build:
-    uses: ./.github/workflows/build.yml
+  # 只用 Linux：macOS 主機常常排不到（2026-12-25 連續三次等了 15 分鐘後被取消）
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install pip==26.3
+          pip install -r requirements.txt -c constraints.txt
+
+      - name: Test
+        run: pytest

@@ -1,0 +1,17 @@
+# PR 改到套件版本、打包設定或 workflow 時，合併前先確認三個平台都打包得出來
+name: Build check
+
+on:
+  pull_request:
+    paths:
+      - requirements.txt
+      - constraints.txt
+      - bundling_scripts.sh
+      - ".github/workflows/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml

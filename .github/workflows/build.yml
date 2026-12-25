@@ -1,4 +1,4 @@
-# 測試並打包三個平台。PR 檢查和發版共用這一份，發版前就能知道打包會不會壞
+# 測試並打包三個平台。發版（release.yml）和改到打包相關檔案的 PR（build-check.yml）共用這一份
 name: Build
 
 on:
