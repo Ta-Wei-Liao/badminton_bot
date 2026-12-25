@@ -8,20 +8,27 @@ import statistics
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from http.cookies import SimpleCookie
 from typing import Callable
 
 import aiohttp
 import certifi
 from selenium import webdriver
+from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.remote.webelement import WebElement
 from selenium.webdriver.support import expected_conditions
 from selenium.webdriver.support.ui import WebDriverWait
+from yarl import URL
 
 from badminton_bot.utils.errors import describe_error
 
 # 登入頁的提醒視窗與元素都是延遲出現的。登入本身在開搶前三分鐘執行，等久一點不影響搶場地
 LOGIN_WAIT_SECONDS = 10
+
+# 載入頁面的上限。Selenium 預設等 300 秒，比登入到開搶的三分鐘還長，
+# 網站一卡住就會直接錯過開搶
+PAGE_LOAD_TIMEOUT_SECONDS = 30
 
 SLOT_AVAILABLE = "可訂"
 SLOT_TAKEN = "已訂"
@@ -183,6 +190,54 @@ def build_tls_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=certifi.where())
 
 
+def build_cookie_jar(cookies: dict[str, str], site_url: str) -> aiohttp.CookieJar:
+    """Hold the login cookies so that only the booking site, over HTTPS, gets them.
+
+    Cookies handed straight to ClientSession belong to no host, so a redirect
+    would carry them to whatever server it points at.
+
+    Args:
+        cookies (dict[str, str]): the authenticated cookies from Selenium.
+        site_url (str): any URL on the booking site.
+
+    Returns:
+        aiohttp.CookieJar: attach this to the session.
+    """
+    scoped = SimpleCookie()
+    for name, value in cookies.items():
+        scoped[name] = value
+        scoped[name]["path"] = "/"
+        scoped[name]["secure"] = True
+
+    jar = aiohttp.CookieJar()
+    jar.update_cookies(scoped, response_url=URL(site_url))
+    return jar
+
+
+def parse_booking_result(text: str) -> bool:
+    """Read the platform's PT=1&X=<code> verdict out of a booking response.
+
+    Args:
+        text (str): the response body.
+
+    Raises:
+        RuntimeError: neither verdict is present. The message summarises the
+            page without quoting it: it ends up in log files that friends send
+            to the author, and the page may carry the member's details.
+
+    Returns:
+        bool: True when booked, False when the slot was refused.
+    """
+    codes = set(re.findall(r"PT=1&X=(\d+)", text))
+    if "2" in codes:
+        return False
+    if "1" in codes:
+        return True
+
+    found = "、".join(sorted(codes)) or "無"
+    raise RuntimeError(f"搶場地未知的結果（回應 {len(text)} 字元，結果代碼：{found}）")
+
+
 def build_browser_headers(referer: str) -> dict[str, str]:
     """Assemble the headers an ordinary browser would send on this navigation.
 
@@ -258,6 +313,9 @@ class SportsCenterWebService(ABC):
     booking_window_days: int
     courts: tuple[Court, ...]
 
+    # 網站明確拒絕了這組帳密。和「網站沒回應」分開，才不會叫人去檢查沒有錯的密碼
+    login_rejected: bool = False
+
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
 
@@ -286,7 +344,16 @@ class SportsCenterWebService(ABC):
         self._driver = webdriver.Chrome(options=options)
 
         logging.info("開啟%s登入頁", cls.sport_center_name)
-        self._driver.get(cls.login_page_url)
+        try:
+            self._driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT_SECONDS)
+            self._driver.get(cls.login_page_url)
+        except WebDriverException as error:
+            # 逾時可能只是某個圖檔卡住，表單已經能用；真的不能用的話 login() 會判定失敗
+            logging.warning("登入頁沒有完整載入：%s", describe_error(error))
+        except BaseException:
+            # __init__ 拋出時 __exit__ 不會被呼叫，Chrome 得在這裡關
+            self._quit_driver()
+            raise
 
     def get_default_chrome_options(self) -> Options:
         """Setting default chrome browser options and return
@@ -391,8 +458,9 @@ class SportsCenterWebService(ABC):
                 self._get_login_user_name_from_website
             )
         except Exception:
-            login_fail_element = self._get_login_failed_message()
-            logging.error("%s", login_fail_element.text)
+            message = self._get_login_failed_message().text.strip()
+            self.login_rejected = bool(message)
+            logging.error("%s", message or "沒有等到登入結果，網站也沒有顯示錯誤訊息")
             return False
 
         logging.info("%s 登入成功!", welcome_message.text)
@@ -519,7 +587,7 @@ class SportsCenterWebService(ABC):
 
         return aiohttp.ClientSession(
             connector=connector,
-            cookies=cookies,
+            cookie_jar=build_cookie_jar(cookies, type(self).login_page_url),
             headers=build_browser_headers(referer=referer),
             trace_configs=[build_handshake_tracer(self.handshake_timing)],
             timeout=aiohttp.ClientTimeout(
@@ -647,6 +715,7 @@ class SportsCenterWebService(ABC):
                 text = await response.text()
                 rtt = time.perf_counter() - started
                 server_date = response.headers.get("Date")
+                status = response.status
         except Exception as error:
             logging.error("%s %d 點的場地請求失敗：%s", court.name, hour, describe_error(error))
             return BookingAttempt(
@@ -666,9 +735,9 @@ class SportsCenterWebService(ABC):
             error = None
         except RuntimeError as runtime_error:
             success = None
-            error = str(runtime_error)
+            error = f"HTTP {status}：{runtime_error}"
             logging.error(
-                "%s %d 點的場地回應無法判讀：%s", court.name, hour, runtime_error
+                "%s %d 點的場地回應無法判讀：%s", court.name, hour, error
             )
 
         if success is True:

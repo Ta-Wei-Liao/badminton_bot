@@ -551,8 +551,9 @@ class TestBuildTlsContext:
 
 
 class FakeBookingResponse:
-    def __init__(self, body: str, headers: dict[str, str] | None = None):
+    def __init__(self, body: str, headers: dict[str, str] | None = None, status: int = 200):
         self.body = body
+        self.status = status
         self.headers = headers or {}
 
     async def __aenter__(self):
@@ -569,8 +570,9 @@ class FakeBookingResponse:
 
 
 class RecordingSession:
-    def __init__(self, body: str = "PT=1&X=1", headers=None):
+    def __init__(self, body: str = "PT=1&X=1", headers=None, status: int = 200):
         self.body = body
+        self.status = status
         self.headers = headers or {}
         self.requested_urls: list[str] = []
         self.request_epochs: list[float] = []
@@ -580,7 +582,7 @@ class RecordingSession:
 
         self.requested_urls.append(url)
         self.request_epochs.append(time.time())
-        return FakeBookingResponse(self.body, self.headers)
+        return FakeBookingResponse(self.body, self.headers, self.status)
 
 
 COURT = Court("羽球7-4", 1199)
