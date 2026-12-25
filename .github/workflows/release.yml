@@ -12,7 +12,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        # PyInstaller 只能打包出跟 runner 相同架構的程式，所以 Intel Mac 要另外用 Intel runner 建置
+        include:
+          - os: macos-latest
+            arch: arm64
+            zip: BadmintonBot-macOS.zip
+          - os: macos-26-intel
+            arch: x86_64
+            zip: BadmintonBot-macOS-Intel.zip
+          - os: windows-latest
+            zip: BadmintonBot-Windows.zip
     runs-on: ${{ matrix.os }}
     steps:
       # 第三方 action 用 commit SHA 固定：版本標籤可以被改指向，而這個流程有權寫入 Release，
@@ -47,6 +56,16 @@ jobs:
       - name: Build
         run: pyinstaller badminton_bot/main.py --name BadmintonBot --windowed --paths . --collect-all selenium -y
 
+      # runner 標籤對應的架構可能會變，檔名與實際架構不符時寧可失敗，也不要讓球友下載到打不開的檔案
+      - name: Check architecture (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          archs=$(lipo -archs dist/BadmintonBot.app/Contents/MacOS/BadmintonBot)
+          if [ "$archs" != "${{ matrix.arch }}" ]; then
+            echo "::error::打包出來的架構是 ${archs}，預期是 ${{ matrix.arch }}"
+            exit 1
+          fi
+
       # 關掉 App Nap（縮小或被蓋住時計時器會被合併，送出時間會飄），
       # 改了 Info.plist 之後要重新 ad-hoc 簽章，否則 Apple Silicon 不讓它執行
       - name: Disable App Nap and re-sign (macOS)
@@ -58,12 +77,12 @@ jobs:
 
       - name: Zip (macOS)
         if: runner.os == 'macOS'
-        run: ditto -c -k --keepParent dist/BadmintonBot.app BadmintonBot-macOS.zip
+        run: ditto -c -k --keepParent dist/BadmintonBot.app ${{ matrix.zip }}
 
       - name: Zip (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path dist/BadmintonBot -DestinationPath BadmintonBot-Windows.zip
+        run: Compress-Archive -Path dist/BadmintonBot -DestinationPath ${{ matrix.zip }}
 
       # 附上檢查碼：有人轉傳 zip 時，可以比對是不是 Release 頁上的那一份
       - name: Checksum

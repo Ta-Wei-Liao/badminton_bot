@@ -23,8 +23,12 @@
 
 到 [Release 頁面](https://github.com/Ta-Wei-Liao/badminton_bot/releases) 下載最新版本：
 
-- Mac（Apple 晶片）：`BadmintonBot-macOS.zip`
+- Mac（Apple 晶片，M1 之後）：`BadmintonBot-macOS.zip`
+- Mac（Intel）：`BadmintonBot-macOS-Intel.zip`
 - Windows：`BadmintonBot-Windows.zip`
+
+不確定 Mac 是哪一種：點左上角蘋果選單 →「關於這台 Mac」，寫「晶片 Apple M…」的是 Apple 晶片，
+寫「處理器 … Intel …」的是 Intel。
 
 **請只從這個頁面下載**，不要執行別人轉傳的版本：程式沒有簽章，系統分辨不出被動過手腳的檔案。
 每個 zip 旁都有一個 `.sha256` 檢查碼檔，對檔案有疑慮時可以請作者幫忙比對。
@@ -146,4 +150,4 @@ pytest                            # 全部離線測試
 
 發佈：先把 `badminton_bot/__init__.py` 的 `__version__` 改成新版號，再推送同名的 `v*` 標籤
 （例如 `git tag v1.0.0 && git push origin v1.0.0`），兩者不一致時 GitHub Actions 會直接失敗；
-一致的話會在 macOS 與 Windows 上建置並把 zip 上傳到 Release。
+一致的話會在 macOS（Apple 晶片、Intel）與 Windows 上建置並把 zip 上傳到 Release。
