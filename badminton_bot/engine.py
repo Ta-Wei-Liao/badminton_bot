@@ -112,7 +112,7 @@ STAGE_PRE_CHECK = "開放前檢查"
 STAGE_WARM_UP = "預熱連線"
 STAGE_COUNTDOWN = "倒數"
 STAGE_FIRED = "已送出，等待回應"
-STAGE_POST_CHECK = "事後檢查"
+STAGE_POST_CHECK = "結果已出爐，正在做事後檢查"
 STAGE_DONE = "完成"
 
 
@@ -162,7 +162,11 @@ class GrabConfig:
 
 
 def report_slot_states(
-    service, html: str | None, targets: Sequence[BookingTarget], label: str
+    service,
+    html: str | None,
+    targets: Sequence[BookingTarget],
+    label: str,
+    window_open: bool = False,
 ) -> None:
     """Log each target court's state and how many courts survived, at one instant.
 
@@ -175,6 +179,8 @@ def report_slot_states(
         html (str | None): the list page body, or None if it could not be read.
         targets (Sequence[BookingTarget]): the court/hour pairs being booked.
         label (str): "開放前" or "開放後", for the log line.
+        window_open (bool, optional): whether the day has already opened, which
+            decides what a court missing from the page means. Defaults to False.
     """
     if html is None:
         logging.warning("%s無法取得場地列表頁，略過狀態檢查", label)
@@ -189,6 +195,16 @@ def report_slot_states(
         # 「還空著 0 片」讀起來像全被掃光，但真相是這一天還看不到。
         # 頁面完全沒提到我們的場地（連別的時段都沒有），就是這種情況。
         if state == SLOT_UNKNOWN and not available:
+            if window_open:
+                # 頁面只有可訂的格子才帶場地編號，整天訂滿的場地一樣找不到
+                logging.info(
+                    "%s %s %d 點：頁面上沒有這片場地的可訂時段（多半是整天已訂滿）",
+                    label,
+                    booking_target.court.name,
+                    hour,
+                )
+                continue
+
             logging.info(
                 "%s %s %d 點：該日期尚未進入預約窗口，頁面看不到這一天（開搶前的正常狀態）",
                 label,
@@ -422,10 +438,15 @@ class GrabRunner:
     """
 
     def __init__(
-        self, config: GrabConfig, on_stage: Callable[[str], None] = lambda s: None
+        self,
+        config: GrabConfig,
+        on_stage: Callable[[str], None] = lambda s: None,
+        on_results: Callable[[list[BookingAttempt]], None] = lambda a: None,
     ) -> None:
         self._config = config
         self._on_stage = on_stage
+        # 結果一出來就回報；事後檢查和登出在網站卡住時可能要好幾分鐘
+        self._on_results = on_results
         self._cancel_event = threading.Event()
         # 保護 _fired 與 loop/task 的登記：取消與放行只能有一個贏
         self._lock = threading.Lock()
@@ -482,6 +503,13 @@ class GrabRunner:
             self._on_stage(stage)
         except Exception as error:
             logging.warning("回報階段「%s」失敗：%s", stage, describe_error(error))
+
+    def _deliver_results(self, attempts: list[BookingAttempt]) -> None:
+        """Hand over the outcome before the cleanup; a broken UI must not lose it."""
+        try:
+            self._on_results(attempts)
+        except Exception as error:
+            logging.warning("回報結果失敗：%s", describe_error(error))
 
     def _count_down(self, offset: timedelta) -> None:
         try:
@@ -637,6 +665,7 @@ class GrabRunner:
                         reference_epoch=send_at_epoch,
                         source="未校時（立即預約）",
                     )
+                    self._deliver_results(attempts)
 
         # 離開 with 之後才拋：登出、關 Chrome 照常完成
         if attempts is None:
@@ -644,6 +673,49 @@ class GrabRunner:
 
         self._stage(STAGE_DONE)
         return attempts
+
+    async def _measure_server_clock(
+        self, session, url: str, theta_ntp: float | None
+    ) -> ClockMeasurement:
+        """Measure the booking server's clock off url's Date header, and log the outcome."""
+        self._stage(STAGE_CLOCK)
+        probe_deadline_epoch = (self._config.open_at + PROBE_DEADLINE_OFFSET).timestamp()
+        measurement = await run_with_deadline(
+            measure_server_clock(
+                session=session,
+                url=url,
+                deadline_epoch=probe_deadline_epoch,
+                # 用 NTP 把搜尋區間平移到對的位置。本機時鐘差幾秒時，
+                # 預設的 (-2, 2) 會讓真值落在區間外，第一次探測就必然矛盾。
+                initial_interval=seed_interval(theta_ntp),
+            ),
+            budget_seconds=probe_deadline_epoch - time.time(),
+            label="伺服器時鐘探測",
+            fallback=ClockMeasurement(theta=None, uncertainty=0.0),
+        )
+        logging.info(
+            "伺服器校時：θ=%s 不確定度=±%.1f 毫秒 探測 %d 次 捨棄 %d 次",
+            f"{measurement.theta * 1000:+.1f} 毫秒"
+            if measurement.theta is not None
+            else "量測失敗",
+            measurement.uncertainty * 1000,
+            measurement.probe_count,
+            measurement.discarded_count,
+        )
+        if measurement.rtt_samples:
+            logging.info(
+                "探測 RTT：min %.1f／median %.1f／max %.1f 毫秒",
+                min(measurement.rtt_samples) * 1000,
+                measurement.rtt_median * 1000,
+                max(measurement.rtt_samples) * 1000,
+            )
+        if measurement.theta is not None and theta_ntp is not None:
+            logging.info(
+                "與 NTP 的差距 %.1f 毫秒（接近代表伺服器有做 NTP，可信度高）",
+                (measurement.theta - theta_ntp) * 1000,
+            )
+
+        return measurement
 
     async def _grab(
         self, service: SportsCenterWebService, theta_ntp: float | None
@@ -661,41 +733,10 @@ class GrabRunner:
         )
 
         async with service.create_session(cookies=cookies, referer=referer) as session:
-            self._stage(STAGE_CLOCK)
-            probe_deadline_epoch = (config.open_at + PROBE_DEADLINE_OFFSET).timestamp()
-            measurement = await run_with_deadline(
-                measure_server_clock(
-                    session=session,
-                    url=referer,
-                    deadline_epoch=probe_deadline_epoch,
-                    # 用 NTP 把搜尋區間平移到對的位置。本機時鐘差幾秒時，
-                    # 預設的 (-2, 2) 會讓真值落在區間外，第一次探測就必然矛盾。
-                    initial_interval=seed_interval(theta_ntp),
-                ),
-                budget_seconds=probe_deadline_epoch - time.time(),
-                label="伺服器時鐘探測",
-                fallback=ClockMeasurement(theta=None, uncertainty=0.0),
-            )
-            logging.info(
-                "伺服器校時：θ=%s 不確定度=±%.1f 毫秒 探測 %d 次 捨棄 %d 次",
-                f"{measurement.theta * 1000:+.1f} 毫秒"
-                if measurement.theta is not None
-                else "量測失敗",
-                measurement.uncertainty * 1000,
-                measurement.probe_count,
-                measurement.discarded_count,
-            )
-            if measurement.rtt_samples:
-                logging.info(
-                    "探測 RTT：min %.1f／median %.1f／max %.1f 毫秒",
-                    min(measurement.rtt_samples) * 1000,
-                    measurement.rtt_median * 1000,
-                    max(measurement.rtt_samples) * 1000,
-                )
-            if measurement.theta is not None and theta_ntp is not None:
-                logging.info(
-                    "與 NTP 的差距 %.1f 毫秒（接近代表伺服器有做 NTP，可信度高）",
-                    (measurement.theta - theta_ntp) * 1000,
+            measurement = ClockMeasurement(theta=None, uncertainty=0.0)
+            if config.service_cls.probes_server_clock:
+                measurement = await self._measure_server_clock(
+                    session=session, url=referer, theta_ntp=theta_ntp
                 )
 
             # 開放前查看場地狀態。列表頁要 4~5 秒，所以提前到 T-40s 單獨做，
@@ -762,10 +803,9 @@ class GrabRunner:
             # 幾乎都是伺服器處理，拿它的一半去補償會把請求提早好幾秒送出。
             one_way_seconds = service.handshake_timing.one_way_estimate
             logging.info(
-                "單程飛行時間估計 %.1f 毫秒（取自 %d 次握手；回應時間中位數 %.1f 毫秒）",
+                "單程飛行時間估計 %.1f 毫秒（取自 %d 次握手）",
                 one_way_seconds * 1000,
                 len(service.handshake_timing.handshake_samples),
-                measurement.rtt_median * 1000,
             )
 
             send_at_epoch, source, within_clamp = plan_send_time(
@@ -799,6 +839,7 @@ class GrabRunner:
             report_attempts(
                 attempts=attempts, reference_epoch=nominal_epoch, source=source
             )
+            self._deliver_results(attempts)
 
             # 事後偵察：這是「輸幾毫秒」與「根本沒開放給你」之間唯一的判別依據
             self._stage(STAGE_POST_CHECK)
@@ -820,6 +861,7 @@ class GrabRunner:
                 ),
                 targets=targets,
                 label="開放後",
+                window_open=True,
             )
 
         return attempts

@@ -146,6 +146,17 @@ def stage_reporter(events: queue.Queue) -> Callable[[str], None]:
     return report
 
 
+def results_reporter(
+    events: queue.Queue,
+) -> Callable[[Sequence[BookingAttempt]], None]:
+    """The on_results callback handed to the engine: it only enqueues, never touches Tk."""
+
+    def report(attempts: Sequence[BookingAttempt]) -> None:
+        events.put(("results", attempts))
+
+    return report
+
+
 def run_grab(runner: GrabRunner, events: queue.Queue) -> None:
     """Worker-thread body: run the grab and enqueue its outcome. Never touches Tk."""
     try:
@@ -504,7 +515,11 @@ class App:
         self.open_at = open_at
         self.stage = ""
         self.pinned_status = None
-        self.runner = GrabRunner(config, on_stage=stage_reporter(self.events))
+        self.runner = GrabRunner(
+            config,
+            on_stage=stage_reporter(self.events),
+            on_results=results_reporter(self.events),
+        )
         self._set_form_state(locked=True)
         threading.Thread(
             target=run_grab, args=(self.runner, self.events), daemon=True
@@ -600,6 +615,9 @@ class App:
                 break
             if kind == "stage":
                 self._on_stage(payload)
+            elif kind == "results":
+                # 表單要等登出、關 Chrome 之後才解鎖，但結果不必等
+                self._show_results(payload)
             else:
                 self._on_finished(kind, payload)
                 if self.closing:

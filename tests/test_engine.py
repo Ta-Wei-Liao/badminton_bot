@@ -363,6 +363,27 @@ class TestReportSlotStatesDistinguishesNotYetOpen:
         assert "尚未進入預約窗口" in caplog.text
         assert "還空著 0 片" not in caplog.text
 
+    def test_after_opening_a_missing_court_is_not_called_unopened(self, caplog):
+        """場地整天訂滿時頁面上一個可訂的格子都沒有，不能說成還沒開放。"""
+        with caplog.at_level("INFO"):
+            report_slot_states(
+                service=self._service(),
+                html="<html>整天都訂滿了</html>",
+                targets=(target(20),),
+                label="開放後",
+                window_open=True,
+            )
+
+        assert "尚未進入預約窗口" not in caplog.text
+        assert "整天已訂滿" in caplog.text
+
+    def test_the_post_check_knows_the_window_is_open(self, offline_engine, caplog):
+        with caplog.at_level("INFO"):
+            asyncio.run(GrabRunner(make_config()).run())
+
+        assert "開放後 羽球7-1 20 點" in caplog.text
+        assert "尚未進入預約窗口" not in caplog.text
+
     def test_a_genuinely_swept_hour_is_not_mistaken_for_a_closed_window(self, caplog):
         """頁面有渲染我們的場地（別的時段可訂），所以 0 片是真的被掃光。"""
         html = '<a onclick="Step3Action(1196, 19)"></a>'
@@ -693,6 +714,60 @@ class TestCancelInsideTheSpinWindow:
         assert runner.fired is False
 
 
+class TestResultsArriveBeforeTheCleanup:
+    """網站卡住時事後檢查加登出要好幾分鐘（2026-11-25 實測），結果不能等到那之後。"""
+
+    @staticmethod
+    def _record_order(monkeypatch) -> list[str]:
+        order: list[str] = []
+
+        async def fetch_list_page(self, **kwargs):
+            order.append("list_page")
+            return "<html></html>"
+
+        def logout(self):
+            order.append("logout")
+
+        monkeypatch.setattr(FakeService, "fetch_list_page", fetch_list_page)
+        monkeypatch.setattr(FakeService, "logout", logout)
+        return order
+
+    def test_midnight_results_come_before_the_post_check(self, offline_engine, monkeypatch):
+        order = self._record_order(monkeypatch)
+        delivered: list[BookingAttempt] = []
+
+        def on_results(attempts):
+            order.append("results")
+            delivered.extend(attempts)
+
+        attempts = asyncio.run(GrabRunner(make_config(), on_results=on_results).run())
+
+        # 開搶只剩 2 秒，開放前檢查會被跳過，唯一的 list_page 就是事後檢查
+        assert order == ["results", "list_page", "logout"]
+        assert delivered == attempts
+
+    def test_immediate_results_come_before_the_logout(self, offline_engine, monkeypatch):
+        order = self._record_order(monkeypatch)
+        runner = GrabRunner(
+            make_immediate_config(), on_results=lambda attempts: order.append("results")
+        )
+
+        asyncio.run(runner.run())
+
+        assert order == ["results", "logout"]
+
+    def test_a_failing_callback_does_not_lose_the_outcome(self, offline_engine, caplog):
+        def broken(attempts):
+            raise RuntimeError("模擬畫面壞掉")
+
+        attempts = asyncio.run(
+            GrabRunner(make_immediate_config(), on_results=broken).run()
+        )
+
+        assert len(attempts) == 4
+        assert "模擬畫面壞掉" in caplog.text
+
+
 class TestLogoutFailureNeverHidesTheOutcome:
     """搶完之後登出失敗，只能記一筆警告，不能把結果蓋掉。"""
 
@@ -903,6 +978,53 @@ class TestLoginFailedMessage:
 
         assert "沒有等到登入結果" in str(caught.value)
         assert "請確認身分證字號與密碼" not in str(caught.value)
+
+
+class TestServerClockProbe:
+    """中正的列表頁要 5 秒左右，12 次搶午夜的探測全部量測失敗，只是多一個請求。"""
+
+    @staticmethod
+    def _count_probes(monkeypatch) -> list[bool]:
+        from badminton_bot import engine
+
+        probes: list[bool] = []
+
+        async def measured_nothing():
+            return ClockMeasurement(theta=None, uncertainty=0.0)
+
+        # 呼叫當下就記錄：離開搶太近時引擎會丟掉 coroutine 不執行
+        def record_probe(*args, **kwargs):
+            probes.append(True)
+            return measured_nothing()
+
+        monkeypatch.setattr(engine, "measure_server_clock", record_probe)
+        return probes
+
+    def test_zhongzheng_is_not_probed(self, offline_engine, monkeypatch, caplog):
+        probes = self._count_probes(monkeypatch)
+        monkeypatch.setattr(
+            FakeService,
+            "probes_server_clock",
+            ZhongzhengSportsCenterWebService.probes_server_clock,
+        )
+        stages: list[str] = []
+
+        with caplog.at_level("INFO"):
+            attempts = asyncio.run(
+                GrabRunner(make_config(), on_stage=stages.append).run()
+            )
+
+        assert probes == []
+        assert len(attempts) == 4
+        assert "校時中" not in stages
+        assert "量測失敗" not in caplog.text
+
+    def test_a_center_that_allows_it_is_probed(self, offline_engine, monkeypatch):
+        probes = self._count_probes(monkeypatch)
+
+        asyncio.run(GrabRunner(make_config()).run())
+
+        assert probes == [True]
 
 
 class TestLateStart:

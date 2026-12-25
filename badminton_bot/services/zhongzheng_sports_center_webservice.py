@@ -14,6 +14,8 @@ class ZhongzhengSportsCenterWebService(SportsCenterWebService):
     sport_center_name = "中正運動中心"
     login_page_url = "https://bwd.xuanen.com.tw/wd27.aspx?module=login_page&files=login"
     booking_window_days = 7
+    # 列表頁要 5 秒左右，2026-09 到 12 月的 12 次搶午夜沒有一次量得出來
+    probes_server_clock = False
     courts = (
         Court("羽球7-1", 1196),
         Court("羽球7-2", 1197),

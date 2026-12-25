@@ -69,6 +69,8 @@ class FakeService(ZhongzhengSportsCenterWebService):
     login_page_url = ZhongzhengSportsCenterWebService.login_page_url
     booking_window_days = ZhongzhengSportsCenterWebService.booking_window_days
     courts = ZhongzhengSportsCenterWebService.courts
+    # 中正本身不探測；替身打開它，引擎的探測路徑才測得到
+    probes_server_clock = True
 
     instances: list["FakeService"] = []
 
