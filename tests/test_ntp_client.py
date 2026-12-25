@@ -1,4 +1,4 @@
-"""Tests for the SNTP client. No sockets are opened."""
+"""Tests for the SNTP client. Only loopback sockets are opened."""
 
 import struct
 
@@ -9,6 +9,7 @@ from badminton_bot.utils.ntp_client import (
     parse_ntp_response,
     pick_best_sample,
     query_clock_offset,
+    validate_ntp_response,
 )
 
 NTP_EPOCH_DELTA = 2_208_988_800
@@ -106,3 +107,69 @@ class TestQueryClockOffset:
 
         monkeypatch.setattr(ntp_client, "_collect_one_sample", _flaky)
         assert query_clock_offset(sample_count=3) == 0.11
+
+
+COOKIE = b"12345678"
+
+
+def build_reply(first_byte=0x1C, stratum=1, originate=COOKIE) -> bytes:
+    """A well-formed server reply; each argument breaks one property."""
+    timestamps = build_packet(1_800_000_000.0, 1_800_000_000.0)[32:]
+    return bytes([first_byte, stratum]) + b"\x00" * 22 + originate + timestamps
+
+
+class TestValidateNtpResponse:
+    """UDP 誰都能回；不是在回答我們這一問的封包一律捨棄。"""
+
+    def test_accepts_a_genuine_reply(self):
+        validate_ntp_response(build_reply(), COOKIE)
+
+    @pytest.mark.parametrize(
+        "packet",
+        [
+            pytest.param(b"\x00" * 48, id="all-zero"),
+            pytest.param(build_reply()[:20], id="truncated"),
+            pytest.param(build_reply(first_byte=0x1B), id="not-a-server"),
+            pytest.param(build_reply(first_byte=0xDC), id="unsynchronised"),
+            pytest.param(build_reply(stratum=0), id="kiss-of-death"),
+            pytest.param(build_reply(stratum=16), id="stratum-too-high"),
+            pytest.param(build_reply(originate=b"\x00" * 8), id="not-our-question"),
+            pytest.param(build_reply()[:40] + b"\x00" * 8, id="no-transmit-time"),
+        ],
+    )
+    def test_rejects_anything_else(self, packet):
+        with pytest.raises(ValueError):
+            validate_ntp_response(packet, COOKIE)
+
+
+class TestCollectOneSample:
+    @staticmethod
+    def _ask(monkeypatch, make_reply):
+        """Run one exchange against a local UDP server on 127.0.0.1."""
+        import socket
+        import threading
+
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(2)
+
+        def answer():
+            request, client = server.recvfrom(256)
+            server.sendto(make_reply(request), client)
+
+        thread = threading.Thread(target=answer)
+        thread.start()
+        monkeypatch.setattr(ntp_client, "NTP_PORT", server.getsockname()[1])
+        try:
+            return ntp_client._collect_one_sample("127.0.0.1", timeout=2)
+        finally:
+            thread.join()
+            server.close()
+
+    def test_a_reply_echoing_our_request_is_used(self, monkeypatch):
+        theta, _ = self._ask(monkeypatch, lambda req: build_reply(originate=req[40:48]))
+        assert theta != 0
+
+    def test_a_reply_that_does_not_is_rejected(self, monkeypatch):
+        with pytest.raises(ValueError):
+            self._ask(monkeypatch, lambda req: build_reply(originate=b"\x01" * 8))

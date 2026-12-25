@@ -604,6 +604,7 @@ class TestGrabRunner:
     def test_login_failure_raises_instead_of_returning_nothing(self, offline_engine, monkeypatch):
         """空的結果清單在視窗上看起來像「沒搶到」，登入失敗必須講清楚。"""
         monkeypatch.setattr(FakeService, "login", lambda self: None)
+        monkeypatch.setattr(FakeService, "login_rejected", True, raising=False)
 
         with pytest.raises(LoginFailed, match="登入失敗，請確認身分證字號與密碼"):
             asyncio.run(GrabRunner(make_config(open_in=timedelta(minutes=1))).run())
@@ -880,3 +881,80 @@ class TestImmediateRecheckBeforeSending:
         assert service.session.booking_urls == []
         assert service.logged_out
         assert len(calls) == 2
+
+
+class TestLoginFailedMessage:
+    """網站沒回應時叫人檢查帳密，只會讓人反覆重試、增加被停權的風險。"""
+
+    @pytest.mark.parametrize("immediate", [False, True])
+    def test_a_silent_site_is_not_blamed_on_the_password(
+        self, offline_engine, monkeypatch, immediate
+    ):
+        monkeypatch.setattr(FakeService, "login", lambda self: None)
+        monkeypatch.setattr(FakeService, "login_rejected", False, raising=False)
+        config = (
+            make_immediate_config()
+            if immediate
+            else make_config(open_in=timedelta(minutes=1))
+        )
+
+        with pytest.raises(LoginFailed) as caught:
+            asyncio.run(GrabRunner(config).run())
+
+        assert "沒有等到登入結果" in str(caught.value)
+        assert "請確認身分證字號與密碼" not in str(caught.value)
+
+
+class TestLateStart:
+    """登入拖太久時，偵察與重新校時都可能把時間吃過開搶那一刻，寧可不做。"""
+
+    @staticmethod
+    def _run(monkeypatch, seconds_left):
+        """Run with login finishing seconds_left before opening; return what was called."""
+        from badminton_bot import engine
+
+        called: list[str] = []
+        clock = {"left": seconds_left}
+
+        async def no_probe(*args, **kwargs):
+            return ClockMeasurement(theta=None, uncertainty=0.0)
+
+        async def list_page(self, **kwargs):
+            called.append("list")
+            return None
+
+        async def warm_up(self, session, count):
+            called.append("warm_up")
+            return []
+
+        async def race(**kwargs):
+            called.append("race")
+            return []
+
+        def fake_count_down(booking_date, offset, cancel_event):
+            clock["left"] = min(clock["left"], -offset.total_seconds())
+
+        monkeypatch.setattr(engine, "measure_server_clock", no_probe)
+        monkeypatch.setattr(engine, "count_down", fake_count_down)
+        monkeypatch.setattr(engine, "run_booking_race", race)
+        monkeypatch.setattr(
+            engine, "query_clock_offset", lambda *a, **k: called.append("ntp")
+        )
+        monkeypatch.setattr(FakeService, "fetch_list_page", list_page)
+        monkeypatch.setattr(FakeService, "warm_up", warm_up)
+        monkeypatch.setattr(GrabRunner, "_seconds_left", lambda self: clock["left"])
+        asyncio.run(GrabRunner(make_config()).run())
+        return called
+
+    def test_the_normal_schedule_does_everything(self, offline_engine, monkeypatch):
+        # 第一個 ntp 是登入前那次，最後一個 list 是事後偵察
+        assert self._run(monkeypatch, 170) == ["ntp", "list", "ntp", "warm_up", "race", "list"]
+
+    def test_too_late_for_the_list_page(self, offline_engine, monkeypatch):
+        assert self._run(monkeypatch, 30) == ["ntp", "ntp", "warm_up", "race", "list"]
+
+    def test_too_late_to_resync(self, offline_engine, monkeypatch):
+        assert self._run(monkeypatch, 12) == ["ntp", "warm_up", "race", "list"]
+
+    def test_past_the_opening_goes_straight_to_the_race(self, offline_engine, monkeypatch):
+        assert self._run(monkeypatch, -1) == ["ntp", "race", "list"]

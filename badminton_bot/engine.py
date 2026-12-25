@@ -38,7 +38,7 @@ from badminton_bot.services.zhongzheng_sports_center_webservice import (
 )
 from badminton_bot.utils.errors import describe_error
 from badminton_bot.utils.keep_awake import keep_awake
-from badminton_bot.utils.ntp_client import query_clock_offset
+from badminton_bot.utils.ntp_client import MAX_QUERY_SECONDS, query_clock_offset
 from badminton_bot.utils.server_clock import (
     ClockMeasurement,
     measure_server_clock,
@@ -117,7 +117,7 @@ STAGE_DONE = "完成"
 
 
 class LoginFailed(RuntimeError):
-    """The booking site rejected the credentials."""
+    """The booking site rejected the credentials, or never answered the login."""
 
 
 @dataclass(frozen=True)
@@ -544,6 +544,22 @@ class GrabRunner:
                 self._loop = None
                 self._task = None
 
+    @staticmethod
+    def _login_failure(service: SportsCenterWebService) -> LoginFailed:
+        """The error to raise when service did not end up logged in."""
+        logging.error("登入失敗！")
+        if service.login_rejected:
+            return LoginFailed("登入失敗，請確認身分證字號與密碼")
+
+        return LoginFailed(
+            "沒有等到登入結果，可能是網站太慢或連不上。"
+            "請先用瀏覽器確認網站正常，不要連續重試，頻繁登入可能導致帳號被停權"
+        )
+
+    def _seconds_left(self) -> float:
+        """Seconds until the nominal opening; negative once it has passed."""
+        return self._config.open_at.timestamp() - time.time()
+
     async def _run_schedule(self) -> list[BookingAttempt]:
         config = self._config
 
@@ -563,8 +579,7 @@ class GrabRunner:
 
         # 離開 with 之後才拋：登出、關 Chrome 照常完成
         if attempts is None:
-            logging.error("登入失敗！")
-            raise LoginFailed("登入失敗，請確認身分證字號與密碼")
+            raise self._login_failure(service)
 
         self._stage(STAGE_DONE)
         return attempts
@@ -625,8 +640,7 @@ class GrabRunner:
 
         # 離開 with 之後才拋：登出、關 Chrome 照常完成
         if attempts is None:
-            logging.error("登入失敗！")
-            raise LoginFailed("登入失敗，請確認身分證字號與密碼")
+            raise self._login_failure(service)
 
         self._stage(STAGE_DONE)
         return attempts
@@ -688,29 +702,38 @@ class GrabRunner:
             # 不跟預熱擠在最後十秒。只記錄，不對結果做任何分支。
             self._stage(STAGE_PRE_CHECK)
             self._count_down(PRE_CHECK_OFFSET)
-            report_slot_states(
-                service=service,
-                html=await run_with_deadline(
-                    service.fetch_list_page(
-                        session=session,
-                        year=booking_day.year,
-                        month=booking_day.month,
-                        day=booking_day.day,
-                        timeout_seconds=PRE_CHECK_TIMEOUT_SECONDS,
+            # 登入拖太久時剩下的時間不夠，偵察會把校時和開搶一起往後推，寧可不做
+            pre_check_budget = PRE_CHECK_TIMEOUT_SECONDS + LIST_PAGE_DEADLINE_SLACK_SECONDS
+            time_for_pre_check = self._seconds_left() + NTP_REFRESH_OFFSET.total_seconds()
+            if time_for_pre_check >= pre_check_budget:
+                report_slot_states(
+                    service=service,
+                    html=await run_with_deadline(
+                        service.fetch_list_page(
+                            session=session,
+                            year=booking_day.year,
+                            month=booking_day.month,
+                            day=booking_day.day,
+                            timeout_seconds=PRE_CHECK_TIMEOUT_SECONDS,
+                        ),
+                        budget_seconds=pre_check_budget,
+                        label="開放前場地檢查",
+                        fallback=None,
                     ),
-                    budget_seconds=PRE_CHECK_TIMEOUT_SECONDS
-                    + LIST_PAGE_DEADLINE_SLACK_SECONDS,
-                    label="開放前場地檢查",
-                    fallback=None,
-                ),
-                targets=targets,
-                label="開放前",
-            )
+                    targets=targets,
+                    label="開放前",
+                )
+            else:
+                logging.warning("距離開搶太近，跳過開放前場地檢查")
 
             # 重新校時。一開始量的值可能已經是好幾小時前的事，
             # 而實測這台機器十幾分鐘就能漂 1.3 秒。
             self._count_down(NTP_REFRESH_OFFSET)
-            refreshed_theta_ntp = query_clock_offset()
+            refreshed_theta_ntp = None
+            if self._seconds_left() >= MAX_QUERY_SECONDS + WARM_UP_BUDGET_SECONDS:
+                refreshed_theta_ntp = query_clock_offset()
+            else:
+                logging.warning("距離開搶太近，跳過重新校時，沿用登入前量到的值")
             if refreshed_theta_ntp is not None and theta_ntp is not None:
                 logging.info(
                     "本機時鐘在這段期間漂移了 %.1f 毫秒",
@@ -730,7 +753,7 @@ class GrabRunner:
             self._count_down(WARM_UP_OFFSET)
             await run_with_deadline(
                 service.warm_up(session=session, count=len(targets)),
-                budget_seconds=WARM_UP_BUDGET_SECONDS,
+                budget_seconds=min(WARM_UP_BUDGET_SECONDS, self._seconds_left()),
                 label="連線預熱",
                 fallback=[],
             )

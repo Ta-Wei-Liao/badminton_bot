@@ -3,7 +3,11 @@
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webelement import WebElement
 
-from .sports_center_webservice import Court, SportsCenterWebService
+from .sports_center_webservice import (
+    Court,
+    SportsCenterWebService,
+    parse_booking_result,
+)
 
 
 class ZhongshanSportsCenterWebService(SportsCenterWebService):
@@ -71,9 +75,4 @@ class ZhongshanSportsCenterWebService(SportsCenterWebService):
         )
 
     def _is_booking_success(self, text: str) -> bool:
-        if "PT=1&X=2" in text:
-            return False
-        elif "PT=1&X=1" in text:
-            return True
-        else:
-            raise RuntimeError(f"搶場地未知的結果:\n {text}")
+        return parse_booking_result(text)

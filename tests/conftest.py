@@ -16,6 +16,7 @@ from badminton_bot.services.zhongzheng_sports_center_webservice import (
 class FakeResponse:
     def __init__(self, body: str):
         self.body = body
+        self.status = 200
         self.headers = {}
 
     async def __aenter__(self):
